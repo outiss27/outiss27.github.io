@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Libros a Excel</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/html5-qrcode/2.3.8/html5-qrcode.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<style>
+:root{--bg:#f3f6f8;--card:#fff;--ink:#12263a;--mute:#5d6f80;--line:#d5dee6;--acc:#0f766e;--accink:#fff;--bad:#b42318}
+@media(prefers-color-scheme:dark){:root{--bg:#0e1a26;--card:#16273a;--ink:#e8eff5;--mute:#9db0c2;--line:#2a3f55;--acc:#2dd4bf;--accink:#06201d;--bad:#ff8a80}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,sans-serif;padding:16px;max-width:560px;margin-inline:auto}
+h1{font:700 26px/1.2 Georgia,serif;margin:4px 0 14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:14px}
+button{font:inherit;font-weight:600;border:0;border-radius:10px;padding:12px 16px;background:var(--acc);color:var(--accink);width:100%}
+button.sec{background:transparent;color:var(--ink);border:1px solid var(--line)}
+button.x{width:auto;padding:6px 12px;background:transparent;color:var(--bad);border:1px solid var(--line)}
+button:disabled{opacity:.5}
+input{font:inherit;color:var(--ink);background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:10px;width:100%}
+.row{display:flex;gap:8px;margin-top:10px}.row>*{flex:1}.row>.fit{flex:none}
+#reader{border-radius:10px;overflow:hidden;margin-top:10px}
+#msg{margin:10px 0 0;color:var(--mute);min-height:1.4em}
+.item{border-top:1px solid var(--line);padding:10px 0}
+.item:first-child{border-top:0}
+.isbn{font-weight:700;letter-spacing:.03em}
+.item .row{align-items:center}
+label{font-size:14px;color:var(--mute)}
+</style>
+</head>
+<body>
+<h1>Libros a Excel</h1>
+
+<div class="card">
+  <button id="camBtn">Abrir cámara</button>
+  <div id="reader"></div>
+  <p id="msg">Apunta al código de barras de la contraportada.</p>
+  <div class="row">
+    <input id="manual" inputmode="numeric" placeholder="O escribe el ISBN (10 o 13 dígitos)">
+    <button class="fit" id="addBtn" style="width:auto">Agregar</button>
+  </div>
+</div>
+
+<div class="card">
+  <strong id="count">0 libros registrados</strong>
+  <div id="list"></div>
+  <button class="sec" id="clearBtn" style="margin-top:10px">Vaciar lista</button>
+</div>
+
+<div class="card">
+  <label for="key">Clave de Google Books (opcional)</label>
+  <input id="key" placeholder="AIza...">
+  <button id="genBtn" style="margin-top:12px">Generar Excel</button>
+  <p id="prog" style="color:var(--mute);margin:10px 0 0"></p>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+let lista = JSON.parse(localStorage.getItem('libros') || '[]'); // {isbn, nota}
+$('key').value = localStorage.getItem('apikey') || '';
+const guardar = () => localStorage.setItem('libros', JSON.stringify(lista));
+
+function norm(s) {
+  s = s.replace(/[-\s]/g, '').toUpperCase();
+  if (/^\d{9}[\dX]$/.test(s)) {
+    const b = '978' + s.slice(0, 9); let t = 0;
+    for (let i = 0; i < 12; i++) t += +b[i] * (i % 2 ? 3 : 1);
+    return b + ((10 - t % 10) % 10);
+  }
+  return /^97[89]\d{10}$/.test(s) ? s : null;
+}
+
+function render() {
+  $('count').textContent = lista.length + (lista.length === 1 ? ' libro registrado' : ' libros registrados');
+  $('list').innerHTML = '';
+  lista.forEach((l, i) => {
+    const d = document.createElement('div'); d.className = 'item';
+    d.innerHTML = '<div class="isbn"></div><div class="row"><input placeholder="Nota (ej. segunda edición)"><button class="x fit">Quitar</button></div>';
+    d.querySelector('.isbn').textContent = l.isbn;
+    const inp = d.querySelector('input'); inp.value = l.nota || '';
+    inp.oninput = () => { l.nota = inp.value; guardar(); };
+    d.querySelector('button').onclick = () => { lista.splice(i, 1); guardar(); render(); };
+    $('list').appendChild(d);
+  });
+}
+
+function agregar(txt) {
+  const c = norm(txt);
+  if (!c) { $('msg').textContent = 'ISBN no válido: ' + txt; return false; }
+  if (lista.some(l => l.isbn === c)) { $('msg').textContent = 'Ya estaba registrado: ' + c; return false; }
+  lista.push({ isbn: c, nota: '' }); guardar(); render();
+  $('msg').textContent = 'Registrado: ' + c;
+  if (navigator.vibrate) navigator.vibrate(120);
+  return true;
+}
+
+// ---- Cámara ----
+let qr = null, activa = false, ultimo = '', ultimoT = 0;
+$('camBtn').onclick = async () => {
+  if (activa) { await qr.stop(); activa = false; $('camBtn').textContent = 'Abrir cámara'; return; }
+  try {
+    qr = qr || new Html5Qrcode('reader', { formatsToSupport: [Html5QrcodeSupportedFormats.EAN_13], verbose: false });
+    await qr.start({ facingMode: 'environment' }, { fps: 10, qrbox: { width: 260, height: 120 } }, txt => {
+      const t = Date.now();
+      if (txt === ultimo && t - ultimoT < 3000) return;
+      ultimo = txt; ultimoT = t; agregar(txt);
+    }, () => {});
+    activa = true; $('camBtn').textContent = 'Cerrar cámara';
+  } catch (e) {
+    $('msg').textContent = 'No se pudo abrir la cámara. Revisa el permiso del navegador y que la página use https.';
+  }
+};
+$('addBtn').onclick = () => { if (agregar($('manual').value)) $('manual').value = ''; };
+$('clearBtn').onclick = () => { if (lista.length && confirm('¿Borrar toda la lista?')) { lista = []; guardar(); render(); } };
+
+// ---- Búsqueda ----
+const esperar = ms => new Promise(r => setTimeout(r, ms));
+async function pedir(url, n = 3) {
+  for (let i = 0; i < n; i++) {
+    try { const r = await fetch(url); if (r.ok) return await r.json(); } catch (e) {}
+    await esperar(1500 * (i + 1));
+  }
+  return null;
+}
+async function google(i, key) {
+  const r = await pedir('https://www.googleapis.com/books/v1/volumes?q=isbn:' + i + (key ? '&key=' + encodeURIComponent(key) : ''));
+  if (r && r.totalItems) { const v = r.items[0].volumeInfo;
+    return [v.title, (v.authors || []).join(', '), v.publisher, v.publishedDate]; }
+}
+async function olibro(i) {
+  const r = await pedir('https://openlibrary.org/api/books?bibkeys=ISBN:' + i + '&format=json&jscmd=data');
+  const d = r && r['ISBN:' + i];
+  if (d) return [d.title, (d.authors || []).map(a => a.name).join(', '), (d.publishers || []).map(p => p.name).join(', '), d.publish_date];
+}
+async function obusca(i) { // la fecha aquí es el primer año de la obra
+  const r = await pedir('https://openlibrary.org/search.json?isbn=' + i);
+  if (r && r.numFound) { const d = r.docs[0];
+    return [d.title, (d.author_name || []).join(', '), (d.publisher || [])[0], d.first_publish_year]; }
+}
+async function buscar(i, key) {
+  let res = null;
+  for (const f of [() => google(i, key), () => olibro(i), () => obusca(i)]) {
+    const d = await f();
+    if (d) {
+      if (!res) res = d.slice();
+      else d.forEach((v, k) => { if (!res[k]) res[k] = v; });
+      if (res[0] && res[1] && res[2]) break;
+    }
+    await esperar(500);
+  }
+  return res;
+}
+
+// ---- Excel ----
+$('genBtn').onclick = async () => {
+  if (!lista.length) { $('prog').textContent = 'Primero registra al menos un libro.'; return; }
+  const key = $('key').value.trim(); localStorage.setItem('apikey', key);
+  $('genBtn').disabled = true;
+  const filas = []; let faltan = 0;
+  for (let n = 0; n < lista.length; n++) {
+    const l = lista[n];
+    $('prog').textContent = 'Buscando ' + (n + 1) + ' de ' + lista.length + '…';
+    const d = await buscar(l.isbn, key);
+    if (d) filas.push({ Libro: d[0] || '', Autor: d[1] || '', Editorial: d[2] || '', 'Publicación': d[3] || '', Notas: l.nota || '', ISBN: l.isbn });
+    else { faltan++; filas.push({ Libro: 'Libro no encontrado - Libro ' + faltan, Autor: '', Editorial: '', 'Publicación': '', Notas: l.nota || '', ISBN: l.isbn }); }
+  }
+  const ws = XLSX.utils.json_to_sheet(filas, { header: ['Libro', 'Autor', 'Editorial', 'Publicación', 'Notas', 'ISBN'] });
+  ws['!cols'] = [{ wch: 40 }, { wch: 28 }, { wch: 24 }, { wch: 12 }, { wch: 24 }, { wch: 16 }];
+  const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, ws, 'Libros');
+  XLSX.writeFile(wb, 'libros.xlsx');
+  $('prog').textContent = 'Listo: ' + filas.length + ' libros' + (faltan ? ', ' + faltan + ' sin encontrar (llénalos a mano con el ISBN).' : '.');
+  $('genBtn').disabled = false;
+};
+
+render();
+</script>
+</body>
+</html>
